@@ -14,6 +14,11 @@ on:
     secrets:
       SSH_PRIVATE_KEY:
         required: true
+      # Tailscale federated identity for tag:ci. Only read when TAILNET is true.
+      TS_OAUTH_CLIENT_ID:
+        required: false
+      TS_AUDIENCE:
+        required: false
     inputs:
       REMOTE_TARGET:
         required: true
@@ -27,11 +32,19 @@ on:
       PREVIEW_SITE_URL:
         required: true
         type: string
+      TAILNET:
+        # Join the tailnet before installing, for sites that depend on a
+        # package from the tailnet-only registry (npm.fujocoded.dev). The
+        # caller must also grant `id-token: write`.
+        required: false
+        type: boolean
+        default: false
 
 jobs:
     build:
         runs-on: ubuntu-latest
         if: |
+          !inputs.TAILNET &&
           github.event.action != 'closed' &&
           (github.event_name != 'pull_request_target' ||
           contains('MEMBER OWNER COLLABORATOR', github.event.pull_request.author_association))
@@ -39,7 +52,8 @@ jobs:
             pull-requests: write
             contents: read
         steps:
-            - name: announce deploy preview attempt
+            - &announce
+              name: announce deploy preview attempt
               if: ${{ env.IS_PR == 'true' }}
               uses: thollander/actions-comment-pull-request@v2
               with:
@@ -47,25 +61,59 @@ jobs:
                      Started attempt to build a new deploy preview for PR ${{ env.PR_NUMBER }}.
                  # This makes it easier to find this comment again to update it
                  comment_tag: pr_published
-            - name: Checkout your repository using git
+            - &checkout
+              name: Checkout your repository using git
               uses: actions/checkout@v4
               with:
                  ref: ${{ env.REF_TO_CHECKOUT }}
-            - name: Install, build, and upload your site output
+            - &build
+              name: Install, build, and upload your site output
               uses: withastro/action@v4
-            - run: ls -la # debugging step: check if the built files uploaded correctly
+            - &list
+              run: ls -la # debugging step: check if the built files uploaded correctly
+
+    # Same build, run from inside the tailnet. A separate job so that only
+    # callers who opt in with TAILNET need to grant `id-token: write`.
+    build-tailnet:
+        runs-on: ubuntu-latest
+        if: |
+          inputs.TAILNET &&
+          github.event.action != 'closed' &&
+          (github.event_name != 'pull_request_target' ||
+          contains('MEMBER OWNER COLLABORATOR', github.event.pull_request.author_association))
+        permissions:
+            pull-requests: write
+            contents: read
+            # Lets the Tailscale action log in with GitHub's OIDC token.
+            id-token: write
+        steps:
+            - *announce
+            - *checkout
+            - name: Join the tailnet as tag:ci
+              # tag:ci can only reach the npm registry and tailnet DNS.
+              uses: tailscale/github-action@v4
+              with:
+                 oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+                 audience: ${{ secrets.TS_AUDIENCE }}
+                 tags: tag:ci
+            - *build
+            - *list
 
     deploy-website:
         runs-on: ubuntu-latest
-        # For security reasons, only run this if the PR was authored by someone we know
+        # For security reasons, only run this if the PR was authored by someone we know.
+        # One of the two build jobs runs and the other is skipped, so check
+        # that one succeeded instead of the default "all needs succeeded".
         if: |
+          !cancelled() &&
+          (needs.build.result == 'success' || needs.build-tailnet.result == 'success') &&
           github.event.action != 'closed' &&
           (github.event_name != 'pull_request_target' ||
           contains('MEMBER OWNER COLLABORATOR', github.event.pull_request.author_association))
         permissions:
           pull-requests: write
           contents: read
-        needs: build
+        needs: [build, build-tailnet]
         steps:
             - name: Compute deploy path
               # DEPLOY_PATH = REMOTE_TARGET + suffix
